@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>BIS Certification Tracker</title>
+
+<!-- Firebase -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.0/firebase-app.js";
+  import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, getDocs, getDoc } from "https://www.gstatic.com/firebasejs/10.7.0/firebase-firestore.js";
+  import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.0/firebase-auth.js";
+
+  // ─────────────────────────────────────────────────────
+  // PASTE YOUR FIREBASE CONFIG HERE
+  // Go to: Firebase Console → Your Project → Project Settings → Your Apps
+  // ─────────────────────────────────────────────────────
+  const firebaseConfig = {
+    apiKey: "PASTE_API_KEY",
+    authDomain: "PASTE_AUTH_DOMAIN",
+    projectId: "PASTE_PROJECT_ID",
+    storageBucket: "PASTE_STORAGE_BUCKET",
+    messagingSenderId: "PASTE_SENDER_ID",
+    appId: "PASTE_APP_ID"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+  const auth = getAuth(app);
+
+  // ── Helpers ──────────────────────────────────────────
+  const STAGES = ["New Inquiry","Documents Collecting","Application Submitted","BIS Review","Factory Inspection","Testing","Approved","Rejected"];
+  const COLORS = {"New Inquiry":"#6366f1","Documents Collecting":"#f59e0b","Application Submitted":"#3b82f6","BIS Review":"#8b5cf6","Factory Inspection":"#ec4899","Testing":"#14b8a6","Approved":"#22c55e","Rejected":"#ef4444"};
+  const CERT_TYPES = ["ISI Mark","CRS","FMCS","ISO 17025","Other"];
+  const COUNTRIES = ["India","China","Bangladesh","Nepal","Bhutan","Japan","South Korea","Germany","Indonesia","Vietnam","Malaysia","Russia","Italy","Thailand","Other"];
+  const AVATAR_COLORS = ["#6366f1","#f59e0b","#22c55e","#ec4899","#14b8a6","#ef4444","#8b5cf6","#3b82f6"];
+
+  function genId() { return Date.now().toString(36) + Math.random().toString(36).slice(2); }
+  function today() { return new Date().toLocaleDateString("en-IN"); }
+  function initials(n) { return n.trim().split(" ").map(w=>w[0]).join("").toUpperCase().slice(0,2); }
+  function avatarColor(n) { let h=0; for(let c of n) h=(h+c.charCodeAt(0))%AVATAR_COLORS.length; return AVATAR_COLORS[h]; }
+  function esc(s) { return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+  function avatar(name, size=32) {
+    return `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${avatarColor(name)};color:white;display:flex;align-items:center;justify-content:center;font-size:${Math.floor(size*0.38)}px;font-weight:700;flex-shrink:0">${esc(initials(name))}</div>`;
+  }
+
+  // ── State ─────────────────────────────────────────────
+  let currentUser = null;
+  let clients = [];
+  let filterStage = "All";
+  let selectedId = null;
+  let onlineUsers = [];
+  let heartbeatInterval = null;
+  let unsubClients = null;
+  let form = { name:"", company:"", product:"", country:"India", certType:"ISI Mark", stage:"New Inquiry", note:"" };
+
+  // ── Auth State ────────────────────────────────────────
+  onAuthStateChanged(auth, async (fbUser) => {
+    if (fbUser) {
+      const userDoc = await getDoc(doc(db, "users", fbUser.uid));
+      const displayName = userDoc.exists() ? userDoc.data().name : fbUser.email.split("@")[0];
+      currentUser = { id: fbUser.uid, name: displayName };
+      showApp();
+    } else {
+      currentUser = null;
+      if (unsubClients) { unsubClients(); unsubClients = null; }
+      if (heartbeatInterval) { clearInterval(heartbeatInterval); heartbeatInterval = null; }
+      showLogin();
+    }
+  });
+
+  // ── Login ─────────────────────────────────────────────
+  function showLogin() {
+    document.getElementById("loginScreen").style.display = "flex";
+    document.getElementById("appScreen").style.display = "none";
+  }
+
+  function showApp() {
+    document.getElementById("loginScreen").style.display = "none";
+    document.getElementById("appScreen").style.display = "block";
+    startListeners();
+  }
+
+  window._doLogin = async function() {
+    const userId = document.getElementById("l_userid").value.trim();
+    const password = document.getElementById("l_password").value.trim();
+    const errEl = document.getElementById("l_error");
+    const btn = document.getElementById("l_btn");
+    if (!userId || !password) { errEl.textContent = "Please enter both User ID and password."; errEl.style.display="block"; return; }
+    btn.textContent = "Signing in..."; btn.disabled = true;
+    try {
+      const email = userId.toLowerCase() + "@bistracker.app";
+      const cred = await signInWithEmailAndPassword(auth, email, password);
+      const userDoc = await getDoc(doc(db, "users", cred.user.uid));
+      const displayName = userDoc.exists() ? userDoc.data().name : userId;
+      currentUser = { id: cred.user.uid, name: displayName };
+      errEl.style.display = "none";
+    } catch(e) {
+      let msg = "Login failed. Check your credentials.";
+      if (e.code==="auth/invalid-credential"||e.code==="auth/wrong-password"||e.code==="auth/user-not-found") msg = "Invalid User ID or password.";
+      if (e.code==="auth/too-many-requests") msg = "Too many attempts. Try again later.";
+      errEl.textContent = "⚠️ " + msg; errEl.style.display = "block";
+    }
+    btn.textContent = "Sign In →"; btn.disabled = false;
+  };
+
+  window.doLogout = async function() {
+    try { await deleteDoc(doc(db,"presence",currentUser.id)); } catch {}
+    await signOut(auth);
+  };
+
+  window.togglePass = function() {
+    const inp = document.getElementById("l_password");
+    const btn = document.getElementById("l_togglepass");
+    inp.type = inp.type==="password" ? "text" : "password";
+    btn.textContent = inp.type==="password" ? "👁️" : "🙈";
+  };
+
+  // ── Listeners ─────────────────────────────────────────
+  function startListeners() {
+    unsubClients = onSnapshot(collection(db,"clients"), snap => {
+      clients = snap.docs.map(d=>({id:d.id,...d.data()}));
+      clients.sort((a,b)=>(b.createdAt||"").localeCompare(a.createdAt||""));
+      renderDashboard();
+    });
+    writePresence(); readPresence();
+    heartbeatInterval = setInterval(() => { writePresence(); readPresence(); }, 8000);
+  }
+
+  async function writePresence() {
+    if (!currentUser) return;
+    try { await setDoc(doc(db,"presence",currentUser.id),{id:currentUser.id,name:currentUser.name,lastSeen:Date.now()}); } catch {}
+  }
+
+  async function readPresence() {
+    try {
+      const snap = await getDocs(collection(db,"presence"));
+      const now = Date.now();
+      onlineUsers = snap.docs.map(d=>d.data()).filter(p=>now-p.lastSeen<20000);
+      renderOnlineBar();
+      renderOnlineAvatars();
+    } catch {}
+  }
+
+  // ── Render Dashboard ───────────────────────────────────
+  function renderDashboard() {
+    const search = (document.getElementById("searchInput")||{value:""}).value.toLowerCase();
+    document.getElementById("clientCount").textContent = clients.length + " client" + (clients.length!==1?"s":"") + " total";
+
+    const stageCounts = {};
+    STAGES.forEach(s => stageCounts[s] = clients.filter(c=>c.stage===s).length);
+
+    // Pills
+    let pillsHtml = `<button class="pill ${filterStage==="All"?"pill-active-dark":""}" onclick="setFilter('All')">All (${clients.length})</button>`;
+    STAGES.filter(s=>stageCounts[s]>0).forEach(s => {
+      const active = filterStage===s;
+      pillsHtml += `<button class="pill" style="${active?`background:${COLORS[s]};color:white;`:""}" onclick="setFilter('${esc(s)}')">${esc(s)} (${stageCounts[s]})</button>`;
+    });
+    document.getElementById("pills").innerHTML = pillsHtml;
+
+    // Cards
+    const filtered = clients.filter(c => {
+      const ms = filterStage==="All" || c.stage===filterStage;
+      const mq = !search || c.name.toLowerCase().includes(search) || c.company.toLowerCase().includes(search);
+      return ms && mq;
+    });
+
+    if (filtered.length===0) {
+      document.getElementById("cardList").innerHTML = `<div class="empty">${clients.length===0?"No clients yet. Click '+ Add' to get started.":"No clients match your filter."}</div>`;
+      return;
+    }
+
+    document.getElementById("cardList").innerHTML = filtered.map(c => `
+      <div class="card" style="border-left-color:${COLORS[c.stage]}" onclick="openDetail('${c.id}')">
+        <div class="card-left">
+          <div class="card-name">${esc(c.company)}</div>
+          <div class="card-sub">${esc(c.name)}${c.product?` · ${esc(c.product)}`:""}<span class="muted">${c.addedBy?` · by ${esc(c.addedBy)}`:""}</span></div>
+        </div>
+        <div class="card-right">
+          <span class="badge" style="background:${COLORS[c.stage]}22;color:${COLORS[c.stage]}">${esc(c.stage)}</span>
+          <div class="card-meta">${esc(c.certType)}${c.country?` · 🌐 ${esc(c.country)}`:""} · ${esc(c.createdAt)}</div>
+        </div>
+      </div>`).join("");
+  }
+
+  function renderOnlineBar() {
+    if (!onlineUsers.length) { document.getElementById("onlineBar").style.display="none"; return; }
+    document.getElementById("onlineBar").style.display="flex";
+    document.getElementById("onlineBar").innerHTML = `<span class="online-label">🟢 ONLINE NOW</span>` +
+      onlineUsers.map(u=>`<div class="online-chip">${avatar(u.name,20)}<span>${esc(u.name)}${u.id===currentUser?.id?" (you)":""}</span></div>`).join("");
+  }
+
+  function renderOnlineAvatars() {
+    document.getElementById("onlineAvatars").innerHTML = onlineUsers.map((u,i)=>
+      `<div title="${esc(u.name)}${u.id===currentUser?.id?" (you)":""}" style="margin-left:${i>0?-8:0}px;border:2px solid #1e293b;border-radius:50%;position:relative;z-index:${onlineUsers.length-i}">
+        ${avatar(u.name,28)}
+        <div style="position:absolute;bottom:0;right:0;width:8px;height:8px;background:#22c55e;border-radius:50%;border:1.5px solid #1e293b"></div>
+      </div>`).join("");
+    document.getElementById("onlineCount").textContent = onlineUsers.length ? `${onlineUsers.length} online` : "";
+  }
+
+  // ── Filter & Search ────────────────────────────────────
+  window.setFilter = function(s) { filterStage=s; renderDashboard(); };
+  window.doSearch = function() { renderDashboard(); };
+
+  // ── Add Client ─────────────────────────────────────────
+  window.openAddModal = function() { document.getElementById("addModal").classList.add("open"); }
+  window.closeAddModal = function() { document.getElementById("addModal").classList.remove("open"); }
+
+  window.submitAdd = async function() {
+    const name = document.getElementById("f_name").value.trim();
+    const company = document.getElementById("f_company").value.trim();
+    if (!name||!company) { alert("Please enter Contact Name and Company."); return; }
+    const btn = document.getElementById("f_submit");
+    btn.textContent="Adding..."; btn.disabled=true;
+    const stage = document.getElementById("f_stage").value;
+    const note = document.getElementById("f_note").value.trim();
+    await setDoc(doc(db,"clients",genId()), {
+      name, company,
+      product: document.getElementById("f_product").value.trim(),
+      country: document.getElementById("f_country").value,
+      certType: document.getElementById("f_certType").value,
+      stage, createdAt: today(), addedBy: currentUser.name,
+      notes: note ? [{text:note,date:today(),by:currentUser.name}] : [],
+      stageHistory: [{stage,date:today(),by:currentUser.name}]
+    });
+    ["f_name","f_company","f_product","f_note"].forEach(id=>document.getElementById(id).value="");
+    closeAddModal();
+    btn.textContent="Add Client"; btn.disabled=false;
+  };
+
+  // ── Detail ─────────────────────────────────────────────
+  window.openDetail = function(id) {
+    selectedId = id;
+    renderDetail();
+    document.getElementById("detailModal").classList.add("open");
+  };
+  window.closeDetail = function() { document.getElementById("detailModal").classList.remove("open"); selectedId=null; };
+
+  function renderDetail() {
+    const c = clients.find(x=>x.id===selectedId);
+    if (!c) return;
+    document.getElementById("d_company").textContent = c.company;
+    document.getElementById("d_sub").textContent = c.name + (c.product?` · ${c.product}`:"") + ` · ${c.certType}` + (c.country?` · 🌐 ${c.country}`:"");
+    document.getElementById("d_added").textContent = `Added ${c.createdAt}` + (c.addedBy?` by ${c.addedBy}`:"");
+
+    document.getElementById("d_stages").innerHTML = STAGES.map(s=>
+      `<button class="stage-btn" style="${c.stage===s?`background:${COLORS[s]};color:white;`:""}" onclick="doUpdateStage('${esc(s)}')">${esc(s)}</button>`
+    ).join("");
+
+    document.getElementById("d_history").innerHTML = [...(c.stageHistory||[])].reverse().map(h=>
+      `<div class="history-item"><span style="color:${COLORS[h.stage]};font-weight:600">${esc(h.stage)}</span> · ${esc(h.date)}${h.by?`<span class="muted"> · ${esc(h.by)}</span>`:""}</div>`
+    ).join("") || `<div class="muted">No history.</div>`;
+
+    const notes = c.notes||[];
+    document.getElementById("d_notes").innerHTML = notes.length===0
+      ? `<div class="muted">No notes yet.</div>`
+      : notes.map(n=>`<div class="note-item">${esc(n.text)}<div class="note-date">${esc(n.date)}${n.by?` · ${esc(n.by)}`:""}</div></div>`).join("");
+  }
+
+  window.doUpdateStage = async function(stage) {
+    const c = clients.find(x=>x.id===selectedId); if(!c) return;
+    await setDoc(doc(db,"clients",selectedId),{...c,stage,stageHistory:[...(c.stageHistory||[]),{stage,date:today(),by:currentUser.name}]});
+    renderDetail();
+  };
+
+  window.doAddNote = async function() {
+    const input = document.getElementById("d_noteInput");
+    const text = input.value.trim(); if(!text||!selectedId) return;
+    const c = clients.find(x=>x.id===selectedId); if(!c) return;
+    await setDoc(doc(db,"clients",selectedId),{...c,notes:[...(c.notes||[]),{text,date:today(),by:currentUser.name}]});
+    input.value="";
+    renderDetail();
+  };
+
+  window.doDelete = async function() {
+    if(!confirm("Delete this client? Cannot be undone.")) return;
+    await deleteDoc(doc(db,"clients",selectedId));
+    closeDetail();
+  };
+
+  // Enter key on note input
+  document.addEventListener("keydown", e => {
+    if (e.key==="Enter" && document.activeElement.id==="d_noteInput") doAddNote();
+    if (e.key==="Enter" && document.activeElement.id==="l_password") doLogin();
+  });
+
+  // Close modals on overlay click
+  document.getElementById("addModal").addEventListener("click", e => { if(e.target===e.currentTarget) closeAddModal(); });
+  document.getElementById("detailModal").addEventListener("click", e => { if(e.target===e.currentTarget) closeDetail(); });
+</script>
+
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Segoe UI',system-ui,sans-serif;background:#f8fafc;color:#1e293b;min-height:100vh}
+
+  /* Login */
+  #loginScreen{min-height:100vh;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#1e293b 0%,#334155 100%)}
+  .login-box{background:white;border-radius:18px;padding:40px;width:100%;max-width:380px;box-shadow:0 20px 60px rgba(0,0,0,0.3);text-align:center}
+  .login-icon{width:60px;height:60px;border-radius:16px;background:#6366f1;display:flex;align-items:center;justify-content:center;margin:0 auto 20px;font-size:28px}
+  .login-title{font-size:24px;font-weight:800;margin-bottom:4px}
+  .login-sub{font-size:13px;color:#64748b;margin-bottom:32px}
+  .field-label{font-size:12px;font-weight:600;color:#475569;display:block;margin-bottom:5px;text-align:left}
+  .field-wrap{margin-bottom:16px;text-align:left}
+  .pass-wrap{position:relative}
+  .pass-wrap input{padding-right:42px}
+  .toggle-pass{position:absolute;right:12px;top:50%;transform:translateY(-50%);background:none;border:none;cursor:pointer;font-size:16px;color:#94a3b8}
+  input[type=text],input[type=password],textarea,select{width:100%;border:1.5px solid #e2e8f0;border-radius:9px;padding:11px 14px;font-size:14px;outline:none;font-family:inherit;background:white;color:#1e293b;transition:border 0.2s}
+  input:focus,textarea:focus,select:focus{border-color:#6366f1}
+  .error-box{background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:8px 12px;font-size:13px;color:#dc2626;margin-bottom:12px;text-align:left;display:none}
+  .btn-primary{width:100%;background:#6366f1;color:white;border:none;border-radius:9px;padding:13px;font-size:15px;font-weight:700;cursor:pointer;transition:background 0.2s}
+  .btn-primary:disabled{background:#a5b4fc;cursor:not-allowed}
+  .login-footer{font-size:11px;color:#94a3b8;margin-top:20px;line-height:1.6}
+
+  /* App */
+  #appScreen{display:none}
+  .header{background:#1e293b;color:white;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;gap:12}
+  .header-title{font-size:16px;font-weight:700}
+  .header-sub{font-size:11px;color:#94a3b8;margin-top:1px}
+  .header-right{display:flex;align-items:center;gap:10;flex-shrink:0}
+  .btn-add{background:#6366f1;color:white;border:none;border-radius:8px;padding:7px 13px;font-size:13px;font-weight:600;cursor:pointer}
+  .btn-logout{background:#334155;color:#94a3b8;border:none;border-radius:8px;padding:7px 10px;font-size:13px;cursor:pointer}
+
+  #onlineBar{background:#f0fdf4;border-bottom:1px solid #bbf7d0;padding:7px 20px;display:none;align-items:center;gap:8;flex-wrap:wrap}
+  .online-label{font-size:11px;color:#166534;font-weight:600}
+  .online-chip{display:flex;align-items:center;gap:5px;background:white;border:1px solid #bbf7d0;border-radius:20px;padding:3px 10px 3px 4px;font-size:12px;color:#166534;font-weight:500}
+
+  .main{max-width:900px;margin:0 auto;padding:18px 16px}
+  .pills{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+  .pill{padding:5px 12px;border-radius:20px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:#f1f5f9;color:#475569}
+  .pill-active-dark{background:#1e293b!important;color:white!important}
+  .search{width:100%;border:1.5px solid #e2e8f0;border-radius:8px;padding:9px 14px;font-size:13px;margin-bottom:14px;outline:none;background:white}
+  .card{background:white;border-radius:10px;padding:13px 16px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;box-shadow:0 1px 3px rgba(0,0,0,0.06);border-left:4px solid #ccc;margin-bottom:9px;transition:box-shadow 0.15s}
+  .card:hover{box-shadow:0 3px 10px rgba(0,0,0,0.1)}
+  .card-left{min-width:0}
+  .card-name{font-weight:600;font-size:14px}
+  .card-sub{font-size:12px;color:#64748b;margin-top:2px}
+  .card-right{text-align:right;flex-shrink:0;margin-left:12px}
+  .badge{display:inline-block;border-radius:20px;padding:3px 10px;font-size:11px;font-weight:600}
+  .card-meta{font-size:11px;color:#94a3b8;margin-top:4px}
+  .empty{text-align:center;color:#94a3b8;margin-top:60px;font-size:14px}
+  .muted{color:#94a3b8}
+
+  /* Modals */
+  .overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.55);z-index:200;align-items:flex-start;justify-content:center;overflow-y:auto;padding:20px}
+  .overlay.open{display:flex}
+  .modal{background:white;border-radius:14px;padding:28px;width:100%;max-width:520px;margin:auto}
+  .modal-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:18px}
+  .modal-title{font-size:16px;font-weight:700}
+  .modal-close{background:none;border:none;font-size:26px;cursor:pointer;color:#94a3b8;line-height:1;padding:0 4px}
+  .form-label{font-size:12px;font-weight:600;color:#475569;display:block;margin-bottom:4px;margin-top:12px}
+  .grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:12px;margin-bottom:4px}
+  .grid3 select{padding:8px 6px;font-size:12px;border-radius:7px;border:1.5px solid #e2e8f0}
+  textarea{resize:vertical;border-radius:7px;padding:8px 10px;font-size:13px}
+  .btn-submit{width:100%;background:#6366f1;color:white;border:none;border-radius:8px;padding:11px;font-size:14px;font-weight:600;cursor:pointer;margin-top:18px}
+  .btn-danger{background:none;border:1.5px solid #fca5a5;color:#ef4444;border-radius:7px;padding:7px 16px;font-size:12px;cursor:pointer;margin-top:14px}
+
+  .sec-label{font-size:11px;font-weight:700;color:#94a3b8;letter-spacing:1px;margin-bottom:8px;margin-top:16px;text-transform:uppercase}
+  .stage-btns{display:flex;flex-wrap:wrap;gap:6px}
+  .stage-btn{padding:5px 11px;border-radius:20px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:#f1f5f9;color:#475569}
+  .history{border-left:2px solid #e2e8f0;padding-left:12px}
+  .history-item{font-size:12px;color:#64748b;margin-bottom:4px}
+  .note-item{background:#f8fafc;border-radius:7px;padding:8px 12px;margin-bottom:6px;font-size:13px}
+  .note-date{font-size:11px;color:#94a3b8;margin-top:2px}
+  .note-row{display:flex;gap:8px;margin-top:8px}
+  .note-row input{flex:1;border-radius:7px;padding:8px 10px;font-size:13px;border:1.5px solid #e2e8f0}
+  .btn-small{background:#6366f1;color:white;border:none;border-radius:7px;padding:8px 14px;font-size:13px;cursor:pointer;white-space:nowrap}
+
+  .spin{width:32px;height:32px;border:3px solid #e2e8f0;border-top:3px solid #6366f1;border-radius:50%;animation:spin 0.8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .center-loader{display:flex;align-items:center;justify-content:center;height:100vh;flex-direction:column;gap:12px;color:#64748b}
+</style>
+</head>
+<body>
+
+<!-- Login Screen -->
+<div id="loginScreen">
+  <div class="login-box">
+    <div class="login-icon">📋</div>
+    <div class="login-title">BIS Tracker</div>
+    <div class="login-sub">Sign in to continue</div>
+
+    <div class="field-wrap">
+      <label class="field-label">USER ID</label>
+      <input type="text" id="l_userid" placeholder="Enter your user ID" onkeydown="if(event.key==='Enter')doLogin()" />
+    </div>
+    <div class="field-wrap">
+      <label class="field-label">PASSWORD</label>
+      <div class="pass-wrap">
+        <input type="password" id="l_password" placeholder="Enter your password" onkeydown="if(event.key==='Enter')doLogin()" />
+        <button class="toggle-pass" id="l_togglepass" onclick="togglePass()">👁️</button>
+      </div>
+    </div>
+
+    <div class="error-box" id="l_error"></div>
+    <button class="btn-primary" id="l_btn" onclick="doLogin()">Sign In →</button>
+    <div class="login-footer">Access is restricted.<br/>Contact the admin to get your credentials.</div>
+  </div>
+</div>
+
+<!-- App Screen -->
+<div id="appScreen">
+  <div class="header">
+    <div>
+      <div class="header-title">BIS Certification Tracker</div>
+      <div class="header-sub" id="clientCount">Loading...</div>
+    </div>
+    <div class="header-right">
+      <div style="display:flex" id="onlineAvatars"></div>
+      <div style="font-size:11px;color:#94a3b8" id="onlineCount"></div>
+      <button class="btn-add" onclick="openAddModal()">+ Add</button>
+      <button class="btn-logout" title="Sign out" onclick="doLogout()">⏻</button>
+    </div>
+  </div>
+
+  <div id="onlineBar"></div>
+
+  <div class="main">
+    <div class="pills" id="pills"></div>
+    <input class="search" type="text" id="searchInput" placeholder="Search by name or company..." oninput="doSearch()" />
+    <div id="cardList"></div>
+  </div>
+</div>
+
+<!-- Add Modal -->
+<div class="overlay" id="addModal">
+  <div class="modal">
+    <div class="modal-header">
+      <div class="modal-title">New Client</div>
+      <button class="modal-close" onclick="closeAddModal()">×</button>
+    </div>
+    <label class="form-label">Contact Name *</label>
+    <input type="text" id="f_name" placeholder="e.g. Amit Kumar" />
+    <label class="form-label">Company *</label>
+    <input type="text" id="f_company" placeholder="e.g. ABC Industries Pvt Ltd" />
+    <label class="form-label">Product</label>
+    <input type="text" id="f_product" placeholder="e.g. Steel Pipes, PVC Cables" />
+    <div class="grid3">
+      <div>
+        <label class="form-label" style="margin-top:0">Country</label>
+        <select id="f_country">
+          <option>India</option><option>China</option><option>Bangladesh</option><option>Nepal</option>
+          <option>Bhutan</option><option>Japan</option><option>South Korea</option><option>Germany</option>
+          <option>Indonesia</option><option>Vietnam</option><option>Malaysia</option><option>Russia</option>
+          <option>Italy</option><option>Thailand</option><option>Other</option>
+        </select>
+      </div>
+      <div>
+        <label class="form-label" style="margin-top:0">Cert Type</label>
+        <select id="f_certType">
+          <option>ISI Mark</option><option>CRS</option><option>FMCS</option><option>ISO 17025</option><option>Other</option>
+        </select>
+      </div>
+      <div>
+        <label class="form-label" style="margin-top:0">Stage</label>
+        <select id="f_stage">
+          <option>New Inquiry</option><option>Documents Collecting</option><option>Application Submitted</option>
+          <option>BIS Review</option><option>Factory Inspection</option><option>Testing</option>
+          <option>Approved</option><option>Rejected</option>
+        </select>
+      </div>
+    </div>
+    <label class="form-label">Initial Note</label>
+    <textarea id="f_note" rows="2" placeholder="Any remarks..."></textarea>
+    <button class="btn-submit" id="f_submit" onclick="submitAdd()">Add Client</button>
+  </div>
+</div>
+
+<!-- Detail Modal -->
+<div class="overlay" id="detailModal">
+  <div class="modal">
+    <div class="modal-header">
+      <div>
+        <div class="modal-title" id="d_company"></div>
+        <div style="font-size:13px;color:#64748b;margin-top:3px" id="d_sub"></div>
+        <div style="font-size:11px;color:#94a3b8;margin-top:2px" id="d_added"></div>
+      </div>
+      <button class="modal-close" onclick="closeDetail()">×</button>
+    </div>
+    <div class="sec-label">Update Stage</div>
+    <div class="stage-btns" id="d_stages"></div>
+    <div class="sec-label">Stage History</div>
+    <div class="history" id="d_history"></div>
+    <div class="sec-label">Notes</div>
+    <div id="d_notes"></div>
+    <div class="note-row">
+      <input type="text" id="d_noteInput" placeholder="Add a note..." />
+      <button class="btn-small" onclick="doAddNote()">Add</button>
+    </div>
+    <button class="btn-danger" onclick="doDelete()">Delete Client</button>
+  </div>
+</div>
+
+<script>
+// Fix: doLogin needs to be globally accessible before module loads
+function doLogin() {
+  // Calls the module's doLogin via a deferred approach
+  if (window._doLogin) window._doLogin();
+}
+</script>
+
+</body>
+</html>
